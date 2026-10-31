@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Homework 2. Text ranking with TF-IDF and BM25.
+"""Homework 2. Text ranking with TF-IDF, BM25, and BM25F.
 
 Usage:
     ./solution.py --submission_file=submission.csv PATH-TO-DATA
@@ -35,14 +35,27 @@ def read_qrels(path):
     return qrels
 
 
-def iter_docs(path):
-    """Yield DocumentId and Title + Body without retaining the corpus in memory."""
+def iter_field_docs(path):
+    """Yield DocumentId, Title, and Body without retaining the corpus in memory."""
     with open(path, encoding='utf-8') as f:
         for line in f:
             fields = line.rstrip('\n').split('\t', 3)
             fields += [''] * (4 - len(fields))
             doc_id, _, title, body = fields
-            yield doc_id, title + ' ' + body
+            yield doc_id, title, body
+
+
+def iter_docs(path):
+    """Yield DocumentId and Title + Body without retaining the corpus in memory."""
+    for doc_id, title, body in iter_field_docs(path):
+        yield doc_id, title + ' ' + body
+
+
+def _count_vectorizer():
+    """Keep corpus fields and queries on the same baseline tokenizer."""
+    return CountVectorizer(
+        lowercase=True, token_pattern=r'(?u)\b\w\w+\b', dtype=np.float64,
+    )
 
 
 def tfidf_normalize(matrix, idf):
@@ -62,9 +75,7 @@ class TextIndex:
     """Shared token counts and corpus statistics for lexical ranking."""
 
     def __init__(self, documents):
-        self.vectorizer = CountVectorizer(
-            lowercase=True, token_pattern=r'(?u)\b\w\w+\b', dtype=np.float64,
-        )
+        self.vectorizer = _count_vectorizer()
         doc_ids = []
 
         def texts():
@@ -73,10 +84,39 @@ class TextIndex:
                 yield text
 
         self.counts = self.vectorizer.fit_transform(texts())
+        self._set_statistics(doc_ids)
+
+    def _set_statistics(self, doc_ids):
+        """Derive merged document statistics from the raw sparse counts."""
         self.doc_rows = {doc_id: i for i, doc_id in enumerate(doc_ids)}
         self.df = np.bincount(self.counts.indices, minlength=self.counts.shape[1])
         self.lengths = np.asarray(self.counts.sum(axis=1)).ravel()
         self.average_length = self.lengths.mean()
+
+
+class FieldIndex(TextIndex):
+    """Shared merged counts plus independently normalized title and body fields."""
+
+    def __init__(self, documents):
+        self.vectorizer = _count_vectorizer()
+        doc_ids = []
+
+        def texts():
+            for doc_id, title, body in documents:
+                doc_ids.append(doc_id)
+                yield title
+                yield body
+
+        fields = self.vectorizer.fit_transform(texts())
+        self.title_counts = fields[::2].tocsr()
+        self.body_counts = fields[1::2].tocsr()
+        del fields
+        self.counts = self.title_counts + self.body_counts
+        self._set_statistics(doc_ids)
+        self.title_lengths = np.asarray(self.title_counts.sum(axis=1)).ravel()
+        self.body_lengths = np.asarray(self.body_counts.sum(axis=1)).ravel()
+        self.title_average_length = self.title_lengths.mean()
+        self.body_average_length = self.body_lengths.mean()
 
 
 class TfidfRanker:
@@ -127,6 +167,71 @@ class BM25Ranker:
     def score(self, query, doc_ids):
         """Score candidates without retrieving or materializing all corpus scores."""
         return bm25_scores(*self.prepare(query, doc_ids), self.k1, self.b)
+
+
+def bm25f_scores(
+    title_tf, body_tf, idf, title_relative_lengths, body_relative_lengths,
+    k1, b_title, b_body, title_weight,
+):
+    """Normalize fields, combine weighted TF, then apply BM25 saturation once."""
+    title_normalization = 1 - b_title + b_title * title_relative_lengths[:, None]
+    body_normalization = 1 - b_body + b_body * body_relative_lengths[:, None]
+    frequencies = np.divide(
+        title_tf, title_normalization,
+        out=np.zeros_like(title_tf), where=title_tf > 0,
+    )
+    frequencies *= title_weight
+    frequencies += np.divide(
+        body_tf, body_normalization,
+        out=np.zeros_like(body_tf), where=body_tf > 0,
+    )
+    weights = frequencies * (k1 + 1)
+    weights /= frequencies + k1
+    return weights @ idf
+
+
+class BM25FRanker:
+    """Own BM25F formula using merged document frequencies and distinct query terms."""
+
+    def __init__(self, index, k1=0.9, b_title=0.5, b_body=0.75, title_weight=2.0):
+        if not np.isfinite(k1) or k1 <= 0:
+            raise ValueError('k1 must be finite and positive')
+        for name, value in (('b_title', b_title), ('b_body', b_body)):
+            if not np.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f'{name} must be finite and between zero and one')
+        if not np.isfinite(title_weight) or title_weight < 0:
+            raise ValueError('title_weight must be finite and nonnegative')
+        self.index = index
+        self.k1 = k1
+        self.b_title, self.b_body = b_title, b_body
+        self.title_weight = title_weight
+        n = index.counts.shape[0]
+        self.idf = np.log1p((n - index.df + 0.5) / (index.df + 0.5))
+
+    def prepare(self, query, doc_ids):
+        """Extract candidate field TF and lengths for distinct in-vocabulary terms."""
+        terms = self.index.vectorizer.transform([query]).indices
+        rows = [self.index.doc_rows[doc_id] for doc_id in doc_ids]
+        title_tf = self.index.title_counts[rows][:, terms].toarray()
+        body_tf = self.index.body_counts[rows][:, terms].toarray()
+        title_lengths = self.index.title_lengths[rows]
+        body_lengths = self.index.body_lengths[rows]
+        title_relative_lengths = (
+            title_lengths / self.index.title_average_length
+            if self.index.title_average_length else np.zeros_like(title_lengths)
+        )
+        body_relative_lengths = (
+            body_lengths / self.index.body_average_length
+            if self.index.body_average_length else np.zeros_like(body_lengths)
+        )
+        return title_tf, body_tf, self.idf[terms], title_relative_lengths, body_relative_lengths
+
+    def score(self, query, doc_ids):
+        """Score only the supplied candidates with combined field term frequency."""
+        return bm25f_scores(
+            *self.prepare(query, doc_ids),
+            self.k1, self.b_title, self.b_body, self.title_weight,
+        )
 
 
 def query_metrics(labels, scores, doc_ids, k=10):
@@ -180,18 +285,25 @@ def evaluate(ranker, queries, qrels, output_file):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Lexical ranking with TF-IDF and BM25')
+    parser = argparse.ArgumentParser(description='Lexical ranking with TF-IDF, BM25, and BM25F')
     parser.add_argument('--submission_file', required=True, help='output Kaggle submission CSV')
     parser.add_argument('--evaluation_file', help='output per-query training evaluation CSV')
-    parser.add_argument('--method', choices=('tfidf', 'bm25'), default='bm25')
-    parser.add_argument('--k1', type=float, default=0.9, help='BM25 TF saturation parameter')
+    parser.add_argument('--method', choices=('tfidf', 'bm25', 'bm25f'), default='bm25f')
+    parser.add_argument('--k1', type=float, default=0.9, help='BM25/BM25F TF saturation parameter')
     parser.add_argument('--b', type=float, default=0.5, help='BM25 length normalization parameter')
+    parser.add_argument('--b_title', type=float, default=0.5, help='BM25F title length normalization')
+    parser.add_argument('--b_body', type=float, default=0.75, help='BM25F body length normalization')
+    parser.add_argument('--title_weight', type=float, default=2.0, help='BM25F title TF weight')
     parser.add_argument('data_dir', type=Path, help='competition data directory')
     args = parser.parse_args()
     start = timer()
 
-    index = TextIndex(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
-    ranker = TfidfRanker(index) if args.method == 'tfidf' else BM25Ranker(index, args.k1, args.b)
+    if args.method == 'bm25f':
+        index = FieldIndex(iter_field_docs(args.data_dir / 'vkmarco-docs.tsv'))
+        ranker = BM25FRanker(index, args.k1, args.b_title, args.b_body, args.title_weight)
+    else:
+        index = TextIndex(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
+        ranker = TfidfRanker(index) if args.method == 'tfidf' else BM25Ranker(index, args.k1, args.b)
     print(
         f'indexed {index.counts.shape[0]} documents, '
         f'{index.counts.shape[1]} terms, {index.counts.nnz} nonzeros; '
