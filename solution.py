@@ -51,8 +51,10 @@ def iter_docs(path):
         yield doc_id, title + ' ' + body
 
 
-def _count_vectorizer():
-    """Keep corpus fields and queries on the same baseline tokenizer."""
+def _count_vectorizer(analyzer=None):
+    """Use the same supplied analyzer for corpus fields and queries."""
+    if analyzer is not None:
+        return CountVectorizer(analyzer=analyzer, dtype=np.float64)
     return CountVectorizer(
         lowercase=True, token_pattern=r'(?u)\b\w\w+\b', dtype=np.float64,
     )
@@ -74,8 +76,8 @@ def tfidf_normalize(matrix, idf):
 class TextIndex:
     """Shared token counts and corpus statistics for lexical ranking."""
 
-    def __init__(self, documents):
-        self.vectorizer = _count_vectorizer()
+    def __init__(self, documents, analyzer=None):
+        self.vectorizer = _count_vectorizer(analyzer)
         doc_ids = []
 
         def texts():
@@ -97,8 +99,8 @@ class TextIndex:
 class FieldIndex(TextIndex):
     """Shared merged counts plus independently normalized title and body fields."""
 
-    def __init__(self, documents):
-        self.vectorizer = _count_vectorizer()
+    def __init__(self, documents, analyzer=None):
+        self.vectorizer = _count_vectorizer(analyzer)
         doc_ids = []
 
         def texts():
@@ -288,34 +290,63 @@ def main():
     parser = argparse.ArgumentParser(description='Lexical ranking with TF-IDF, BM25, and BM25F')
     parser.add_argument('--submission_file', required=True, help='output Kaggle submission CSV')
     parser.add_argument('--evaluation_file', help='output per-query training evaluation CSV')
-    parser.add_argument('--method', choices=('tfidf', 'bm25', 'bm25f'), default='bm25f')
+    parser.add_argument('--method', choices=('final', 'tfidf', 'bm25', 'bm25f'), default='final')
     parser.add_argument('--k1', type=float, default=0.9, help='BM25/BM25F TF saturation parameter')
     parser.add_argument('--b', type=float, default=0.5, help='BM25 length normalization parameter')
     parser.add_argument('--b_title', type=float, default=0.5, help='BM25F title length normalization')
     parser.add_argument('--b_body', type=float, default=0.75, help='BM25F body length normalization')
     parser.add_argument('--title_weight', type=float, default=2.0, help='BM25F title TF weight')
+    parser.add_argument('--spell_max_df', type=int, help='enable correction up to this source DF')
+    parser.add_argument('--spell_ratio', type=float, default=20, help='minimum correction DF ratio')
+    parser.add_argument('--spell_weight', type=float, default=1, help='corrected query score weight')
+    parser.add_argument('--spell_context_penalty', type=float, help='enable corpus bigram correction')
     parser.add_argument('data_dir', type=Path, help='competition data directory')
     args = parser.parse_args()
+    if args.spell_context_penalty is not None and args.spell_max_df is None:
+        parser.error('--spell_context_penalty requires --spell_max_df')
+    if args.method == 'final' and args.spell_max_df is not None:
+        parser.error('The final method uses ranking_config.json; use --method=bm25f for spelling experiments')
     start = timer()
+    test_queries = read_queries(args.data_dir / 'vkmarco-doceval-queries.tsv')
 
-    if args.method == 'bm25f':
+    if args.method == 'final':
+        from integrated_ranking import load_final_ranker
+        ranker = load_final_ranker(args.data_dir, test_queries.values())
+        print(f'final channels ready; elapsed={timer() - start:.3f}s', flush=True)
+    elif args.method == 'bm25f':
         index = FieldIndex(iter_field_docs(args.data_dir / 'vkmarco-docs.tsv'))
         ranker = BM25FRanker(index, args.k1, args.b_title, args.b_body, args.title_weight)
     else:
         index = TextIndex(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
         ranker = TfidfRanker(index) if args.method == 'tfidf' else BM25Ranker(index, args.k1, args.b)
-    print(
-        f'indexed {index.counts.shape[0]} documents, '
-        f'{index.counts.shape[1]} terms, {index.counts.nnz} nonzeros; '
-        f'method={args.method}, elapsed={timer() - start:.3f}s',
-        flush=True,
-    )
+    if args.spell_max_df is not None:
+        from spelling import SpellingRanker
+        ranker = SpellingRanker(
+            ranker, args.spell_max_df, args.spell_ratio, args.spell_weight,
+            error_penalty=args.spell_context_penalty if args.spell_context_penalty is not None else 4,
+        )
+        if args.spell_context_penalty is not None:
+            from spelling_language import BigramLanguageModel
+            context_queries = list(read_queries(args.data_dir / 'vkmarco-doceval-queries.tsv').values())
+            if args.evaluation_file:
+                context_queries.extend(read_queries(args.data_dir / 'vkmarco-doctrain-queries.tsv').values())
+            ranker.language_model = BigramLanguageModel(
+                index, ranker.speller, context_queries,
+                iter_field_docs(args.data_dir / 'vkmarco-docs.tsv'),
+                args.spell_max_df, args.spell_ratio,
+            )
+    if args.method != 'final':
+        print(
+            f'indexed {index.counts.shape[0]} documents, '
+            f'{index.counts.shape[1]} terms, {index.counts.nnz} nonzeros; '
+            f'method={args.method}, elapsed={timer() - start:.3f}s',
+            flush=True,
+        )
     if args.evaluation_file:
         train_queries = read_queries(args.data_dir / 'vkmarco-doctrain-queries.tsv')
         train_qrels = read_qrels(args.data_dir / 'vkmarco-doctrain-qrels.tsv')
         evaluate(ranker, train_queries, train_qrels, args.evaluation_file)
 
-    test_queries = read_queries(args.data_dir / 'vkmarco-doceval-queries.tsv')
     with open(args.data_dir / 'objects.csv', encoding='utf-8') as f:
         objects = [(int(r['ObjectId']), int(r['QueryId']), r['DocumentId']) for r in csv.DictReader(f)]
     candidates = {}
