@@ -294,16 +294,72 @@ def main():
     parser.add_argument('--b_title', type=float, default=0.5, help='BM25F title length normalization')
     parser.add_argument('--b_body', type=float, default=0.75, help='BM25F body length normalization')
     parser.add_argument('--title_weight', type=float, default=2.0, help='BM25F title TF weight')
+    parser.add_argument(
+        '--preprocessing', default='baseline',
+        choices=('baseline', 'normalization', 'lemma', 'stop', 'lemma_stop'),
+        help='document and query normalization mode',
+    )
+    parser.add_argument('--url_weight', type=float, default=0.0, help='additional URL BM25 weight')
+    parser.add_argument('--url_view', choices=('full', 'path'), default='path')
+    parser.add_argument('--cache_dir', type=Path, help='processed-document cache directory')
+    parser.add_argument(
+        '--positional_weights', type=float, nargs=3, default=(0, 0, 0),
+        metavar=('TITLE', 'WINDOW', 'PHRASE'),
+        help='IDF-scaled coverage, proximity, and exact-phrase weights',
+    )
     parser.add_argument('data_dir', type=Path, help='competition data directory')
     args = parser.parse_args()
+    if any(args.positional_weights) and args.preprocessing != 'baseline':
+        parser.error('positional features require baseline preprocessing')
     start = timer()
+    test_queries = read_queries(args.data_dir / 'vkmarco-doceval-queries.tsv')
+    with open(args.data_dir / 'objects.csv', encoding='utf-8') as f:
+        objects = [(int(r['ObjectId']), int(r['QueryId']), r['DocumentId']) for r in csv.DictReader(f)]
+    if args.evaluation_file:
+        train_queries = read_queries(args.data_dir / 'vkmarco-doctrain-queries.tsv')
+        train_qrels = read_qrels(args.data_dir / 'vkmarco-doctrain-qrels.tsv')
 
+    analyzer = None
+    if args.preprocessing != 'baseline':
+        from preprocessing import TextAnalyzer, cached_preprocessed_fields
+
+        analyzer = TextAnalyzer(
+            lemmatize=args.preprocessing in ('lemma', 'lemma_stop'),
+            remove_stopwords=args.preprocessing in ('stop', 'lemma_stop'),
+            normalize=True,
+        )
+        fields = cached_preprocessed_fields(
+            args.data_dir / 'vkmarco-docs.tsv', analyzer, args.cache_dir,
+        )
+    else:
+        fields = iter_field_docs(args.data_dir / 'vkmarco-docs.tsv')
     if args.method == 'bm25f':
-        index = FieldIndex(iter_field_docs(args.data_dir / 'vkmarco-docs.tsv'))
+        index = FieldIndex(fields)
         ranker = BM25FRanker(index, args.k1, args.b_title, args.b_body, args.title_weight)
     else:
-        index = TextIndex(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
+        index = TextIndex((doc_id, title + ' ' + body) for doc_id, title, body in fields)
         ranker = TfidfRanker(index) if args.method == 'tfidf' else BM25Ranker(index, args.k1, args.b)
+    if analyzer is not None:
+        from preprocessing import PreprocessedRanker
+
+        ranker = PreprocessedRanker(ranker, analyzer)
+    if args.url_weight != 0:
+        from url_ranking import URLIndex, URLRanker, iter_url_docs
+
+        url_index = URLIndex(iter_url_docs(args.data_dir / 'vkmarco-docs.tsv'), args.url_view)
+        ranker = URLRanker(ranker, url_index, args.url_weight)
+    if any(args.positional_weights):
+        from proximity_ranking import ProximityRanker, build_features
+
+        queries_by_doc = {}
+        for _, query_id, doc_id in objects:
+            queries_by_doc.setdefault(doc_id, set()).add(test_queries[query_id])
+        if args.evaluation_file:
+            for query_id, judgments in train_qrels.items():
+                for doc_id in judgments:
+                    queries_by_doc.setdefault(doc_id, set()).add(train_queries[query_id])
+        features = build_features(args.data_dir / 'vkmarco-docs.tsv', queries_by_doc, index)
+        ranker = ProximityRanker(ranker, features, args.positional_weights)
     print(
         f'indexed {index.counts.shape[0]} documents, '
         f'{index.counts.shape[1]} terms, {index.counts.nnz} nonzeros; '
@@ -311,13 +367,8 @@ def main():
         flush=True,
     )
     if args.evaluation_file:
-        train_queries = read_queries(args.data_dir / 'vkmarco-doctrain-queries.tsv')
-        train_qrels = read_qrels(args.data_dir / 'vkmarco-doctrain-qrels.tsv')
         evaluate(ranker, train_queries, train_qrels, args.evaluation_file)
 
-    test_queries = read_queries(args.data_dir / 'vkmarco-doceval-queries.tsv')
-    with open(args.data_dir / 'objects.csv', encoding='utf-8') as f:
-        objects = [(int(r['ObjectId']), int(r['QueryId']), r['DocumentId']) for r in csv.DictReader(f)]
     candidates = {}
     for object_id, query_id, doc_id in objects:
         candidates.setdefault(query_id, []).append((object_id, doc_id))
