@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Homework 2. Text ranking - TF-IDF baseline.
+"""Homework 2. Text ranking with TF-IDF and BM25.
 
 Usage:
     ./solution.py --submission_file=submission.csv PATH-TO-DATA
@@ -58,8 +58,8 @@ def tfidf_normalize(matrix, idf):
     return matrix
 
 
-class TfidfRanker:
-    """Cosine similarity with corpus-wide IDF and a shared query/document tokenizer."""
+class TextIndex:
+    """Shared token counts and corpus statistics for lexical ranking."""
 
     def __init__(self, documents):
         self.vectorizer = CountVectorizer(
@@ -72,17 +72,61 @@ class TfidfRanker:
                 doc_ids.append(doc_id)
                 yield text
 
-        counts = self.vectorizer.fit_transform(texts())
+        self.counts = self.vectorizer.fit_transform(texts())
         self.doc_rows = {doc_id: i for i, doc_id in enumerate(doc_ids)}
-        df = np.bincount(counts.indices, minlength=counts.shape[1])
-        self.idf = np.log((1 + counts.shape[0]) / (1 + df)) + 1
-        self.documents = tfidf_normalize(counts, self.idf)
+        self.df = np.bincount(self.counts.indices, minlength=self.counts.shape[1])
+        self.lengths = np.asarray(self.counts.sum(axis=1)).ravel()
+        self.average_length = self.lengths.mean()
+
+
+class TfidfRanker:
+    """Cosine similarity with corpus-wide IDF and a shared query/document tokenizer."""
+
+    def __init__(self, index):
+        self.index = index
+        self.idf = np.log((1 + index.counts.shape[0]) / (1 + index.df)) + 1
+        self.documents = tfidf_normalize(index.counts.copy(), self.idf)
 
     def score(self, query, doc_ids):
         """Score only the supplied candidates; empty/OOV queries receive zero."""
-        query_vector = tfidf_normalize(self.vectorizer.transform([query]), self.idf)
-        rows = [self.doc_rows[doc_id] for doc_id in doc_ids]
+        query_vector = tfidf_normalize(self.index.vectorizer.transform([query]), self.idf)
+        rows = [self.index.doc_rows[doc_id] for doc_id in doc_ids]
         return (self.documents[rows] @ query_vector.T).toarray().ravel()
+
+
+def bm25_scores(frequencies, idf, relative_lengths, k1, b):
+    """Sum BM25 contributions over distinct query terms, without query-TF weights."""
+    normalization = k1 * (1 - b + b * relative_lengths[:, None])
+    weights = np.divide(
+        frequencies * (k1 + 1), frequencies + normalization,
+        out=np.zeros_like(frequencies), where=frequencies > 0,
+    )
+    return weights @ idf
+
+
+class BM25Ranker:
+    """Own BM25 formula with positive Robertson IDF and raw document lengths."""
+
+    def __init__(self, index, k1=0.9, b=0.5):
+        if not np.isfinite(k1) or k1 <= 0:
+            raise ValueError('k1 must be finite and positive')
+        if not np.isfinite(b) or not 0 <= b <= 1:
+            raise ValueError('b must be finite and between zero and one')
+        self.index = index
+        self.k1, self.b = k1, b
+        n = index.counts.shape[0]
+        self.idf = np.log1p((n - index.df + 0.5) / (index.df + 0.5))
+
+    def prepare(self, query, doc_ids):
+        """Extract only query-term frequencies for the supplied candidates."""
+        terms = self.index.vectorizer.transform([query]).indices
+        rows = [self.index.doc_rows[doc_id] for doc_id in doc_ids]
+        frequencies = self.index.counts[rows][:, terms].toarray()
+        return frequencies, self.idf[terms], self.index.lengths[rows] / self.index.average_length
+
+    def score(self, query, doc_ids):
+        """Score candidates without retrieving or materializing all corpus scores."""
+        return bm25_scores(*self.prepare(query, doc_ids), self.k1, self.b)
 
 
 def query_metrics(labels, scores, doc_ids, k=10):
@@ -99,11 +143,16 @@ def query_metrics(labels, scores, doc_ids, k=10):
     return metrics
 
 
+def validation_query_ids(qrels):
+    """Keep the baseline's deterministic query-level 80/20 split."""
+    shuffled = np.random.default_rng(42).permutation(sorted(qrels))
+    return set(shuffled[int(0.8 * len(shuffled)):])
+
+
 def evaluate(ranker, queries, qrels, output_file):
     """Save paired per-query results on a fixed 800/200 train-query split."""
-    query_ids = np.asarray(sorted(qrels))
-    shuffled = np.random.default_rng(42).permutation(query_ids)
-    validation_ids = set(shuffled[int(0.8 * len(shuffled)):])
+    query_ids = sorted(qrels)
+    validation_ids = validation_query_ids(qrels)
     rows = []
     for query_id in query_ids:
         doc_ids = sorted(qrels[query_id])
@@ -115,8 +164,8 @@ def evaluate(ranker, queries, qrels, output_file):
         writer = csv.writer(f)
         writer.writerow([
             'QueryId', 'Split', 'Candidates',
-            'TfidfNDCG10Exp', 'RandomExpectedNDCG10Exp',
-            'TfidfNDCG10Linear', 'RandomExpectedNDCG10Linear',
+            'ScoreNDCG10Exp', 'RandomExpectedNDCG10Exp',
+            'ScoreNDCG10Linear', 'RandomExpectedNDCG10Linear',
         ])
         writer.writerows(rows)
     for split in ('all', 'tune', 'validation'):
@@ -131,18 +180,22 @@ def evaluate(ranker, queries, qrels, output_file):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='TF-IDF cosine ranking baseline')
+    parser = argparse.ArgumentParser(description='Lexical ranking with TF-IDF and BM25')
     parser.add_argument('--submission_file', required=True, help='output Kaggle submission CSV')
     parser.add_argument('--evaluation_file', help='output per-query training evaluation CSV')
+    parser.add_argument('--method', choices=('tfidf', 'bm25'), default='bm25')
+    parser.add_argument('--k1', type=float, default=0.9, help='BM25 TF saturation parameter')
+    parser.add_argument('--b', type=float, default=0.5, help='BM25 length normalization parameter')
     parser.add_argument('data_dir', type=Path, help='competition data directory')
     args = parser.parse_args()
     start = timer()
 
-    ranker = TfidfRanker(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
+    index = TextIndex(iter_docs(args.data_dir / 'vkmarco-docs.tsv'))
+    ranker = TfidfRanker(index) if args.method == 'tfidf' else BM25Ranker(index, args.k1, args.b)
     print(
-        f'indexed {ranker.documents.shape[0]} documents, '
-        f'{ranker.documents.shape[1]} terms, {ranker.documents.nnz} nonzeros; '
-        f'elapsed={timer() - start:.3f}s',
+        f'indexed {index.counts.shape[0]} documents, '
+        f'{index.counts.shape[1]} terms, {index.counts.nnz} nonzeros; '
+        f'method={args.method}, elapsed={timer() - start:.3f}s',
         flush=True,
     )
     if args.evaluation_file:
